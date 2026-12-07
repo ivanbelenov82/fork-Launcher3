@@ -1,0 +1,95 @@
+name: Launcher3 VPS diagnostics and build
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Select the fixed operation to run on the VPS
+        required: true
+        type: choice
+        options:
+          - diagnose-kotlin
+          - build-baseline
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launcher3-vps-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  launcher3:
+    name: Run allowlisted Launcher3 task on VPS
+    runs-on: [self-hosted, linux, x64, launcher3-vps]
+    timeout-minutes: 90
+    steps:
+      - name: Run selected operation
+        shell: bash
+        env:
+          TASK: ${{ inputs.task }}
+        run: |
+          set -uo pipefail
+          PROJECT_DIR="/home/debian/Launcher3_Work"
+          LOG_DIR="$RUNNER_TEMP/launcher3-vps"
+          mkdir -p "$LOG_DIR"
+          LOG_FILE="$LOG_DIR/$TASK.log"
+
+          {
+            echo "Task: $TASK"
+            echo "Host: $(hostname)"
+            echo "Date: $(date -Is)"
+            echo "Project: $PROJECT_DIR"
+            echo
+            cd "$PROJECT_DIR" || exit 20
+
+            export ANDROID_HOME=/opt/android-sdk
+            export ANDROID_SDK_ROOT=/opt/android-sdk
+
+            echo "=== Java ==="
+            java -version 2>&1
+            echo "=== SDK ==="
+            test -d "$ANDROID_HOME" && echo "SDK present" || { echo "SDK missing"; exit 21; }
+
+            case "$TASK" in
+              diagnose-kotlin)
+                java -Xmx768m -classpath gradle/wrapper/gradle-wrapper.jar \
+                  org.gradle.wrapper.GradleWrapperMain \
+                  --no-daemon --max-workers=1 \
+                  -Dorg.gradle.jvmargs="-Xmx1024m -XX:MaxMetaspaceSize=384m" \
+                  --stacktrace --info \
+                  compileAospWithoutQuickstepDebugKotlin
+                ;;
+              build-baseline)
+                java -Xmx768m -classpath gradle/wrapper/gradle-wrapper.jar \
+                  org.gradle.wrapper.GradleWrapperMain \
+                  --no-daemon --max-workers=1 \
+                  -Dorg.gradle.jvmargs="-Xmx1024m -XX:MaxMetaspaceSize=384m" \
+                  assembleAospWithoutQuickstepDebug
+                ;;
+              *)
+                echo "Unsupported task"
+                exit 22
+                ;;
+            esac
+          } 2>&1 | tee "$LOG_FILE"
+          status=${PIPESTATUS[0]}
+          echo "$status" > "$LOG_DIR/exit-code.txt"
+          exit "$status"
+
+      - name: Collect APK outputs
+        if: always() && inputs.task == 'build-baseline'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/launcher3-vps/apk"
+          find /home/debian/Launcher3_Work -type f -path '*/build/outputs/apk/*/*.apk' \
+            -exec cp --parents {} "$RUNNER_TEMP/launcher3-vps/apk/" \; 2>/dev/null || true
+
+      - name: Upload diagnostics and build outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher3-vps-${{ inputs.task }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/launcher3-vps/
+          if-no-files-found: warn
+          retention-days: 7
